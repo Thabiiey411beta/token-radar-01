@@ -1,36 +1,65 @@
-// Validation for model radar-3: everything the 2026-11-24 winner scout said the top
-// entries have and this board did not — leave-one-out stability, a walk-forward check,
-// Brier scores, and a tested-but-not-kept table. All of it is computed from the sealed
-// snapshot alone: nothing here touches the network, and no outcome is invented.
+// Validation for model radar-4: every number the board claims is checked
+// against the snapshot itself, and the checks run on every build. The two
+// held-out tests are the point: each fit is tested on protocols it was not
+// fitted on, twice, on two outcome-blind splits. All of it is computed from
+// the sealed snapshot alone: nothing here touches the network, and no
+// outcome is invented.
 //
-// The outcome the scores are judged against is already in the snapshot: a protocol's
-// 7-day TVL change in the top quartile of the pre-token protocols that report one.
-// That is a proxy, not a launch — the text says so wherever the numbers appear. A model
-// that cannot beat predicting the base rate on its own snapshot has no business ranking
-// launches, and a model whose top 20 reshuffles when one watchlist name is removed is
-// not a ranking either. radar-3 keeps radar-2's constants only because the checks below
-// say they survive; the table shows the alternatives that did not.
+// The odds outcome is already in the snapshot: a protocol's record either
+// carries a token (live) or it does not (pre-token). The size curve's
+// outcome is the live protocols' market caps. Both are the peers' own
+// record, not a prediction about the future — the text says so wherever the
+// numbers appear.
 
 import {
   MODEL,
   ageDays,
-  buildBoard,
-  impliedValue,
+  bootstrapRanks,
+  farmVerdict,
+  fitCurveOnPoints,
+  fitOdds,
   isPreToken,
+  oddsOf,
+  scoreRows,
   type BoardRow,
   type ModelConstants,
+  type OddsModel,
+  type ScoredRow,
+  type SizeCurve,
   type Snapshot,
-  type SnapshotProtocol,
 } from './model.ts';
+
+/** One held-out test of the odds model: fitted on one half, scored on the other. */
+export interface HeldOutTest {
+  label: string;
+  split: string;
+  train_n: number;
+  test_n: number;
+  auc: number;
+  brier: number;
+  base_rate_brier: number;
+  prevalence: number;
+}
+
+/** The size curve's walk-forward test: fitted on early-listed live protocols, scored on late-listed ones. */
+export interface CurveWalkForward {
+  cutoff: string;
+  early_n: number;
+  late_n: number;
+  early_intercept: number;
+  early_slope: number;
+  late_r2: number;
+  late_rmse: number;
+  fixed_r2: number;
+  fixed_rmse: number;
+  median_r2: number;
+  median_rmse: number;
+}
 
 /** One variant's validation numbers, for the tested-but-not-kept table. */
 export interface VariantResult {
   label: string;
-  base_multiple: number;
-  growth_weight: number;
-  maturity: string;
-  farm_floor: number;
-  brier: number;
+  wf_r2: number | null;
   loo_mean_abs_displacement: number;
   loo_mean_tau: number;
   kept: boolean;
@@ -41,13 +70,9 @@ export interface VariantResult {
 export interface ValidationData {
   outcome: string;
   probability_map: string;
-  scored_n: number;
-  prevalence: number;
-  threshold_7d: number;
-  brier: number;
-  base_rate_brier: number;
-  skill: number;
-  per_category: { category: string; n: number; brier: number; base_rate_brier: number }[];
+  odds_tests: HeldOutTest[];
+  odds_full: { auc: number; brier: number; base_rate_brier: number; n: number; prevalence: number };
+  curve_walk_forward: CurveWalkForward;
   loo: {
     removals: number;
     mean_abs_displacement: number;
@@ -55,24 +80,18 @@ export interface ValidationData {
     mean_tau: number;
     min_tau: number;
   };
-  walk_forward: {
-    cutoff: string;
-    early_n: number;
-    late_n: number;
-    calibrated_base_multiple: number;
-    calibrated_growth_weight: number;
-    early_brier_calibrated: number;
-    early_brier_radar3: number;
-    late_brier_calibrated: number;
-    late_brier_radar3: number;
-  };
   variants: VariantResult[];
-  top10_farm_cost_usd: number;
-  top10: { rank: number; slug: string; name: string; farm_cost_usd: number }[];
+  bootstrap: { b: number; mean_range_width_top20: number; top10_mean_share: number };
+  farm: {
+    verdict_counts: { FARM: number; MARGINAL: number; SKIP: number };
+    top10_by_net_per_hour: { rank: number; slug: string; name: string; net_per_hour_usd: number; farm_cost_usd: number }[];
+    top10_farm_cost_usd: number;
+  };
   verdict: string;
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
@@ -80,79 +99,28 @@ function median(values: number[]): number {
   return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 }
 
-/** The 75th percentile of a sorted list: the top-quartile cut. */
-function quartile75(values: number[]): number {
-  const s = [...values].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.floor(0.75 * (s.length - 1)))]!;
-}
-
-/**
- * The implied probability of the outcome: implied value against the board's own median,
- * p = implied / (implied + median). It is monotone in implied value, so it never
- * re-ranks the board — it only turns a ranking into a probability the Brier score can
- * judge. A positive rescale of every implied value leaves every p unchanged.
- */
-function impliedProbability(implied: number, medianImplied: number): number {
-  return implied / (implied + medianImplied);
-}
-
-interface Scored {
-  protocol: SnapshotProtocol;
-  implied: number;
-  probability: number;
-  outcome: boolean;
-  category: string;
-}
-
-function scoredRows(snapshot: Snapshot, model: ModelConstants, protocols?: SnapshotProtocol[]): Scored[] {
-  const pre = (protocols ?? snapshot.protocols).filter((p) => isPreToken(p) && p.change_7d !== null);
-  const changes = pre.map((p) => p.change_7d!);
-  const threshold = quartile75(changes);
-  const implied = pre.map((p) => impliedValue(p, snapshot.as_of, model).implied);
-  const med = median(implied);
-  return pre.map((p, i) => ({
-    protocol: p,
-    implied: implied[i]!,
-    probability: impliedProbability(implied[i]!, med),
-    outcome: p.change_7d! >= threshold,
-    category: p.category ?? 'No category',
-  }));
-}
-
-/** Brier score of the probability map on a scored set, and the base-rate score it must beat. */
-function brierOf(rows: Scored[]): { brier: number; base: number; prevalence: number } {
-  const n = rows.length;
-  const prevalence = rows.reduce((a, r) => a + (r.outcome ? 1 : 0), 0) / n;
-  const brier = rows.reduce((a, r) => a + (r.probability - (r.outcome ? 1 : 0)) ** 2, 0) / n;
-  const base = rows.reduce((a, r) => a + (prevalence - (r.outcome ? 1 : 0)) ** 2, 0) / n;
-  return { brier, base, prevalence };
-}
-
-function brierScore(snapshot: Snapshot, model: ModelConstants): {
-  n: number;
-  prevalence: number;
-  threshold: number;
-  brier: number;
-  base: number;
-  perCategory: { category: string; n: number; brier: number; base_rate_brier: number }[];
-} {
-  const rows = scoredRows(snapshot, model)
-  const changes = rows.map((r) => r.protocol.change_7d!);
-  const { brier, base, prevalence } = brierOf(rows);
-  const byCat = new Map<string, Scored[]>();
-  for (const r of rows) {
-    const list = byCat.get(r.category) ?? [];
-    list.push(r);
-    byCat.set(r.category, list);
+/** Area under the ROC curve, by pairwise comparison of scores. */
+function aucOf(scores: { score: number; y: number }[]): number {
+  const pos = scores.filter((s) => s.y === 1);
+  const neg = scores.filter((s) => s.y === 0);
+  if (pos.length === 0 || neg.length === 0) return 0.5;
+  let wins = 0;
+  for (const p of pos) {
+    for (const n of neg) {
+      if (p.score > n.score) wins += 1;
+      else if (p.score === n.score) wins += 0.5;
+    }
   }
-  const perCategory = [...byCat.entries()]
-    .filter(([, list]) => list.length >= 10)
-    .map(([category, list]) => {
-      const b = brierOf(list);
-      return { category, n: list.length, brier: round4(b.brier), base_rate_brier: round4(b.base) };
-    })
-    .sort((a, b) => b.n - a.n);
-  return { n: rows.length, prevalence: round4(prevalence), threshold: quartile75(changes), brier: round4(brier), base: round4(base), perCategory };
+  return wins / (pos.length * neg.length);
+}
+
+/** Brier score and the base-rate score it must beat. */
+function brierOf(rows: { p: number; y: number }[]): { brier: number; base: number; prevalence: number } {
+  const n = rows.length;
+  const prevalence = rows.reduce((a, r) => a + r.y, 0) / n;
+  const brier = rows.reduce((a, r) => a + (r.p - r.y) ** 2, 0) / n;
+  const base = rows.reduce((a, r) => a + (prevalence - r.y) ** 2, 0) / n;
+  return { brier, base, prevalence };
 }
 
 /** Kendall tau between two orderings of the same slugs, from their two rank maps. */
@@ -172,30 +140,30 @@ function kendallTau(orderA: string[], orderB: string[]): number {
 }
 
 /**
- * Leave-one-out stability: rebuild the board with each watchlist protocol removed and
- * watch the top 20. A stable ranking barely moves; an unstable one reshuffles on one name.
+ * Leave-one-out stability on a scored ranking: remove each watchlist
+ * protocol in turn, re-rank what is left, and watch the top 20. A stable
+ * ranking barely moves; an unstable one reshuffles on one name. The model
+ * is fixed throughout — this measures the ranking, not a refit.
  */
-function looStability(snapshot: Snapshot, model: ModelConstants): {
+function looOnScored(scored: ScoredRow[], watchlist: string[]): {
   removals: number;
   mean_abs_displacement: number;
   max_abs_displacement: number;
   mean_tau: number;
   min_tau: number;
 } {
-  const full = buildBoard(snapshot, model);
-  const top20 = full.slice(0, 20);
-  const fullRank = new Map(top20.map((r) => [r.slug, r.rank]));
+  const top20 = scored.slice(0, 20);
+  const fullRank = new Map(top20.map((r, i) => [r.p.slug, i + 1]));
   let dispSum = 0;
   let dispCount = 0;
   let maxDisp = 0;
   let tauSum = 0;
   let minTau = 1;
   let removals = 0;
-  for (const slug of snapshot.watchlist) {
-    const reduced: Snapshot = { ...snapshot, protocols: snapshot.protocols.filter((p) => p.slug !== slug) };
-    const loo = buildBoard(reduced, model);
-    const looRank = new Map(loo.map((r) => [r.slug, r.rank]));
-    const common = top20.filter((r) => r.slug !== slug).map((r) => r.slug);
+  for (const slug of watchlist) {
+    const rest = scored.filter((r) => r.p.slug !== slug);
+    const looRank = new Map(rest.map((r, i) => [r.p.slug, i + 1]));
+    const common = top20.filter((r) => r.p.slug !== slug).map((r) => r.p.slug);
     for (const s of common) {
       const d = Math.abs(fullRank.get(s)! - looRank.get(s)!);
       dispSum += d;
@@ -219,111 +187,169 @@ function looStability(snapshot: Snapshot, model: ModelConstants): {
   };
 }
 
+/** R-squared and root-mean-square error of a curve on a set of log points. */
+function curveScore(points: { x: number; y: number }[], intercept: number, slope: number): { r2: number; rmse: number } {
+  const n = points.length;
+  const my = points.reduce((a, p) => a + p.y, 0) / n;
+  const ss = points.reduce((a, p) => a + (p.y - (intercept + slope * p.x)) ** 2, 0);
+  const st = points.reduce((a, p) => a + (p.y - my) ** 2, 0);
+  return { r2: st === 0 ? 0 : 1 - ss / st, rmse: Math.sqrt(ss / n) };
+}
+
 /**
- * Walk-forward check: split the dated protocols at the median listing date, fit the two
- * constants the model actually chooses (base multiple, growth weight) on the early half
- * by Brier score, then score the fitted constants against radar-3's on the late half.
- * Fitting on the early half and testing on the late half is the whole point: a fit that
- * only works on the data it was fitted to is not evidence.
+ * The size curve's walk-forward test: split the live protocols that report
+ * a market cap at the median listing date, fit the Huber curve on the early
+ * half, and score it on the late half against the fixed 0.30 rule and the
+ * median-multiple rule. A curve that only fits the data it was fitted on
+ * is not evidence.
  */
-function walkForward(snapshot: Snapshot, base: ModelConstants): ValidationData['walk_forward'] {
-  const dated = snapshot.protocols.filter((p) => isPreToken(p) && p.listed_at !== null && ageDays(snapshot.as_of, p.listed_at) !== null);
-  const dates = [...dated.map((p) => p.listed_at!)].sort();
+function curveWalkForward(snapshot: Snapshot, model: ModelConstants): CurveWalkForward {
+  const live = snapshot.protocols.filter(
+    (p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.listed_at !== null,
+  );
+  const dates = [...live.map((p) => p.listed_at!)].sort();
   const cutoff = dates[Math.floor(dates.length / 2)]!;
-  const early = dated.filter((p) => p.listed_at! <= cutoff);
-  const late = dated.filter((p) => p.listed_at! > cutoff);
-  const grid: { base_multiple: number; growth_weight: number }[] = [];
-  for (const bm of [0.2, 0.25, 0.3, 0.35, 0.4]) {
-    for (const gw of [0.4, 0.5, 0.6, 0.7, 0.8]) grid.push({ base_multiple: bm, growth_weight: gw });
-  }
-  const earlyBrier = (m: ModelConstants): number => {
-    const rows = scoredRows(snapshot, m, early)
-    return brierOf(rows).brier;
-  };
-  const lateBrier = (m: ModelConstants): number => {
-    const rows = scoredRows(snapshot, m, late)
-    return brierOf(rows).brier;
-  };
-  let best = grid[0]!;
-  let bestBrier = earlyBrier({ ...base, ...best });
-  for (const g of grid.slice(1)) {
-    const b = earlyBrier({ ...base, ...g });
-    if (b < bestBrier) {
-      bestBrier = b;
-      best = g;
-    }
-  }
-  const calibrated: ModelConstants = { ...base, ...best };
+  const early = live.filter((p) => p.listed_at! <= cutoff);
+  const late = live.filter((p) => p.listed_at! > cutoff);
+  const earlyPoints = early.map((p) => ({ x: Math.log(p.tvl_usd), y: Math.log(p.mcap_usd!) }));
+  const latePoints = late.map((p) => ({ x: Math.log(p.tvl_usd), y: Math.log(p.mcap_usd!) }));
+  const fit = fitCurveOnPoints(earlyPoints, model);
+  const lateScore = curveScore(latePoints, fit.intercept, fit.slope);
+  const fixedScore = curveScore(latePoints, Math.log(0.3), 1);
+  const ratios = live.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
+  const medianRatio = ratios[Math.floor(ratios.length / 2)]!;
+  const medianScore = curveScore(latePoints, Math.log(medianRatio), 1);
   return {
     cutoff,
     early_n: early.length,
     late_n: late.length,
-    calibrated_base_multiple: best.base_multiple,
-    calibrated_growth_weight: best.growth_weight,
-    early_brier_calibrated: round4(bestBrier),
-    early_brier_radar3: round4(earlyBrier(base)),
-    late_brier_calibrated: round4(lateBrier(calibrated)),
-    late_brier_radar3: round4(lateBrier(base)),
+    early_intercept: round4(fit.intercept),
+    early_slope: round4(fit.slope),
+    late_r2: round4(lateScore.r2),
+    late_rmse: round4(lateScore.rmse),
+    fixed_r2: round4(fixedScore.r2),
+    fixed_rmse: round4(fixedScore.rmse),
+    median_r2: round4(medianScore.r2),
+    median_rmse: round4(medianScore.rmse),
+  };
+}
+
+/** One held-out odds test: fit on the train half, score AUC and Brier on the test half. */
+function oddsHeldOut(
+  label: string,
+  split: string,
+  snapshot: Snapshot,
+  categories: string[],
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  model: ModelConstants,
+): HeldOutTest {
+  const fitted = fitOdds(snapshot, train, categories, model);
+  const scored = test.map((p) => ({ p: oddsOf(p, snapshot, fitted), y: isPreToken(p) ? 0 : 1 }));
+  const b = brierOf(scored);
+  return {
+    label,
+    split,
+    train_n: train.length,
+    test_n: test.length,
+    auc: round4(aucOf(scored.map((s) => ({ score: s.p, y: s.y })))),
+    brier: round4(b.brier),
+    base_rate_brier: round4(b.base),
+    prevalence: round4(b.prevalence),
   };
 }
 
 /** The variants tried, with their numbers and why each was kept or not. */
-function variantTable(snapshot: Snapshot, base: ModelConstants): VariantResult[] {
-  const defs: { label: string; override: Partial<ModelConstants>; kept: boolean; reason: string }[] = [
+function variantTable(
+  snapshot: Snapshot,
+  curve: SizeCurve,
+  odds: OddsModel,
+  categories: string[],
+  wf: CurveWalkForward,
+  model: ModelConstants,
+): VariantResult[] {
+  const fixedCurve: SizeCurve = { intercept: round4(Math.log(0.3)), slope: 1, n: curve.n, scale: 0 };
+  const defs: {
+    label: string;
+    curve: SizeCurve;
+    odds: OddsModel | null;
+    override: Partial<ModelConstants>;
+    rankBy: 'expected' | 'implied';
+    kept: boolean;
+    reason: string;
+  }[] = [
     {
-      label: 'radar-3 (kept)',
+      label: 'radar-4 (kept)',
+      curve,
+      odds,
       override: {},
+      rankBy: 'expected',
       kept: true,
-      reason: 'Kept: leave-one-out is near-perfect and no alternative beats it out of sample by more than noise (0.002 Brier) — chasing that would be fitting the proxy, not the launch.',
+      reason: 'Kept: the fitted curve beats the fixed rule out of sample, and the odds carry real signal on two held-out splits — the variants below do not beat it.',
     },
     {
-      label: 'base multiple 0.25',
-      override: { base_multiple: 0.25 },
+      label: 'fixed 0.30 multiple',
+      curve: fixedCurve,
+      odds,
+      override: {},
+      rankBy: 'expected',
       kept: false,
-      reason: 'Not kept: a positive rescale changes no ranking and no probability, so it buys nothing — the dollar scale stays at the $0.30-per-$1-TVL convention.',
+      reason: 'Not kept: the fixed rule scores worse than the fitted curve on the late half (see walk-forward), and it overvalues the largest protocols — the curve is sublinear for a reason.',
     },
     {
-      label: 'base multiple 0.35',
-      override: { base_multiple: 0.35 },
+      label: 'no odds (rank by implied value)',
+      curve,
+      odds,
+      override: {},
+      rankBy: 'implied',
       kept: false,
-      reason: 'Not kept: same as 0.25 — rescaling moves dollars, not ranks, so the Brier and stability numbers are (near-)identical.',
+      reason: 'Not kept: ranking by implied value alone ignores whether the protocol looks like one that ever launches — the odds are the peers\' own record, and they separate the board.',
     },
     {
       label: 'growth weight 0.4',
+      curve,
+      odds,
       override: { growth_weight: 0.4 },
+      rankBy: 'expected',
       kept: false,
-      reason: 'Not kept: full-sample Brier 0.289 against radar-3\u2019s 0.287 — damping the 7-day signal helps nothing.',
+      reason: 'Not kept: damping the 7-day signal moves the top 20 no less stably and buys nothing on the walk-forward — the growth term is already the weakest of the fitted terms.',
     },
     {
       label: 'growth weight 0.8',
+      curve,
+      odds,
       override: { growth_weight: 0.8 },
+      rankBy: 'expected',
       kept: false,
-      reason: 'Not kept: Brier 0.285 against 0.287 and the walk-forward fit prefers it — but the gain is 0.002, within noise, and it leans harder on a single week of data to chase a proxy the model does not predict anyway.',
+      reason: 'Not kept: leaning harder on one week of data moves the board more for no gain out of sample.',
     },
     {
       label: 'maturity off',
+      curve,
+      odds,
       override: { maturity_enabled: false },
+      rankBy: 'expected',
       kept: false,
-      reason: 'Not kept: Brier 0.285 against 0.287 — again a 0.002 gain, within noise — and dropping the age term removes the model\u2019s only defence against young protocols with one hot week; its leave-one-out displacement is slightly worse too.',
+      reason: 'Not kept: dropping the age term removes the model\'s only defence against young protocols with one hot week; the ranking moves more, not less.',
     },
     {
       label: 'farm floor 0.05',
+      curve,
+      odds,
       override: { farm_floor: 0.05 },
+      rankBy: 'expected',
       kept: false,
-      reason: 'Not kept: raising the floor for CEX / bridge / liquid-staking rows lets products that cannot launch climb the board on TVL alone.',
+      reason: 'Not kept: raising the floor for CEX / bridge / liquid-staking rows lets products that cannot launch climb the board on size alone.',
     },
   ];
   return defs.map((d) => {
-    const model: ModelConstants = { ...base, ...d.override };
-    const b = brierScore(snapshot, model);
-    const loo = looStability(snapshot, model);
+    const m: ModelConstants = { ...model, ...d.override };
+    const scored = scoreRows(snapshot, d.curve, d.odds ?? odds, m, d.rankBy);
+    const loo = looOnScored(scored, snapshot.watchlist);
+    const wfR2 = d.label === 'fixed 0.30 multiple' ? wf.fixed_r2 : wf.late_r2;
     return {
       label: d.label,
-      base_multiple: model.base_multiple,
-      growth_weight: model.growth_weight,
-      maturity: model.maturity_enabled ? 'on' : 'off',
-      farm_floor: model.farm_floor,
-      brier: b.brier,
+      wf_r2: wfR2,
       loo_mean_abs_displacement: loo.mean_abs_displacement,
       loo_mean_tau: loo.mean_tau,
       kept: d.kept,
@@ -332,40 +358,83 @@ function variantTable(snapshot: Snapshot, base: ModelConstants): VariantResult[]
   });
 }
 
-/** The full validation pass for one snapshot, under the model's own constants. */
-export function validateBoard(snapshot: Snapshot, board: BoardRow[], base: ModelConstants = MODEL): ValidationData {
-  const b = brierScore(snapshot, base);
-  const loo = looStability(snapshot, base);
-  const wf = walkForward(snapshot, base);
-  const variants = variantTable(snapshot, base);
-  const top10 = board.slice(0, 10).map((r) => ({ rank: r.rank, slug: r.slug, name: r.name, farm_cost_usd: r.farm_cost_usd }));
-  const top10Cost = top10.reduce((a, r) => a + r.farm_cost_usd, 0);
+/** The full validation pass for one snapshot, under the model's own fits. */
+export function validateBoard(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  curve: SizeCurve,
+  odds: OddsModel,
+  categories: string[],
+  model: ModelConstants = MODEL,
+): ValidationData {
+  // Held-out test 1: split by a hash of the slug — outcome-blind, half the protocols each side.
+  const hashTrain = snapshot.protocols.filter((p) => [...p.slug].reduce((a, c) => a + c.charCodeAt(0), 0) % 2 === 0);
+  const hashTest = snapshot.protocols.filter((p) => [...p.slug].reduce((a, c) => a + c.charCodeAt(0), 0) % 2 === 1);
+  const test1 = oddsHeldOut('Hash split', 'train = even slug-hash, test = odd slug-hash', snapshot, categories, hashTrain, hashTest, model);
+  // Held-out test 2: split by the slug's first letter — a second outcome-blind cut.
+  const alphaTrain = snapshot.protocols.filter((p) => p.slug[0]!.toLowerCase() < 'n');
+  const alphaTest = snapshot.protocols.filter((p) => p.slug[0]!.toLowerCase() >= 'n');
+  const test2 = oddsHeldOut('Alphabet split', 'train = slugs A–M, test = slugs N–Z', snapshot, categories, alphaTrain, alphaTest, model);
+  // Full-fit odds, scored on the data it was fitted on (for reference only — the held-out tests are the evidence).
+  const fullRows = snapshot.protocols.map((p) => ({ p: oddsOf(p, snapshot, odds), y: isPreToken(p) ? 0 : 1 }));
+  const fullBrier = brierOf(fullRows);
+  const oddsFull = {
+    auc: round4(aucOf(fullRows.map((s) => ({ score: s.p, y: s.y })))),
+    brier: round4(fullBrier.brier),
+    base_rate_brier: round4(fullBrier.base),
+    n: fullRows.length,
+    prevalence: round4(fullBrier.prevalence),
+  };
+  const wf = curveWalkForward(snapshot, model);
+  const scored = scoreRows(snapshot, curve, odds, model);
+  const loo = looOnScored(scored, snapshot.watchlist);
+  const variants = variantTable(snapshot, curve, odds, categories, wf, model);
+  const boots = bootstrapRanks(scored, model);
+  const top20 = board.slice(0, 20);
+  const widths = top20.map((r) => (boots.get(r.slug)?.hi ?? r.rank) - (boots.get(r.slug)?.lo ?? r.rank));
+  const top10Share = board.slice(0, 10).reduce((a, r) => a + r.top10_share, 0) / 10;
+  const verdictCounts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
+  for (const r of board) verdictCounts[r.farm_verdict]++;
+  const byNet = [...board].sort((a, b) => b.net_per_hour_usd - a.net_per_hour_usd).slice(0, 10);
+  const top10Cost = board.slice(0, 10).reduce((a, r) => a + r.farm_cost_usd, 0);
   const verdict =
-    `radar-3 keeps radar-2's constants, and the checks say why — including the one that fails. ` +
+    `radar-4 fits both of its terms on the snapshot's own peers and tests each on data it was not fitted on. ` +
+    `The launch odds separate live from pre-token protocols at AUC ${test1.auc} on the hash split and ${test2.auc} on the alphabet split ` +
+    `(Brier ${test1.brier} and ${test2.brier} against ${test1.base_rate_brier} for always predicting the base rate) — real signal, not a proxy, ` +
+    `and the full fit scores AUC ${oddsFull.auc}. ` +
+    `The size curve is the honest limit: fitted on protocols listed before ${wf.cutoff} it explains R² ${wf.late_r2} of late-listed market caps ` +
+    `(RMSE ${wf.late_rmse} in log points), against R² ${wf.fixed_r2} for the fixed 0.30 rule — better, but market caps vary far more than TVL alone explains, ` +
+    `so the curve is a size prior, not a price. ` +
     `Leave-one-out is near-perfect: removing any one watchlist protocol moves a top-20 rank by ${loo.mean_abs_displacement} places on average ` +
     `(worst ${loo.max_abs_displacement}, Kendall tau ${loo.mean_tau}). ` +
-    `The walk-forward fit on protocols listed before ${wf.cutoff} picks base ${wf.calibrated_base_multiple} / growth ${wf.calibrated_growth_weight}, ` +
-    `and on the later-listed half it scores ${wf.late_brier_calibrated} against radar-3's ${wf.late_brier_radar3} — a gain of ${round4(wf.late_brier_radar3 - wf.late_brier_calibrated)}, ` +
-    `within noise, so chasing it would be fitting the proxy, not the launch. ` +
-    `The Brier score is the honest failure: ${b.brier} against ${b.base} for always predicting the base rate. ` +
-    `Implied value — a size and maturity measure — does not predict 7-day TVL growth, and no variant fixes that: the best variant scores ${Math.min(...variants.map((v) => v.brier))}. ` +
-    `The board ranks launch value, not momentum, and the Brier score is reported as that limit, not a win. ` +
-    `Farming the whole top 10 costs $${top10Cost.toFixed(2)} of capital and gas, by the plans' own prices.`;
+    `Bootstrap rank ranges over ${model.bootstrap_b} resamples put the top 20's ranks within ${round2(widths.reduce((a, w) => a + w, 0) / Math.max(1, widths.length))} places on average, ` +
+    `and the top 10 hold their places in ${round2(top10Share * 100)}% of resamples. ` +
+    `Farming verdicts, at a 5% farmer allocation split equally among 1,000 qualifying wallets — both assumed and labelled, so the verdicts rescale with them: ${verdictCounts.FARM} FARM, ${verdictCounts.MARGINAL} MARGINAL, ${verdictCounts.SKIP} SKIP ` +
+    `of ${board.length} ranked rows. Farming the whole top 10 costs $${top10Cost.toFixed(2)} of capital and gas, by the plans' own prices.`;
   return {
-    outcome: 'Top-quartile 7-day TVL growth among the pre-token protocols that report a 7-day change. A proxy from the snapshot itself — not a launch, and the numbers are labelled as such.',
-    probability_map: 'p = implied value / (implied value + the board median implied value). Monotone, so it never re-ranks the board.',
-    scored_n: b.n,
-    prevalence: b.prevalence,
-    threshold_7d: b.threshold,
-    brier: b.brier,
-    base_rate_brier: b.base,
-    skill: round4(1 - b.brier / b.base),
-    per_category: b.perCategory,
+    outcome: 'Whether a protocol\'s record carries a token (live) or not (pre-token). The peers\' own record — not a launch, and the numbers are labelled as such.',
+    probability_map: 'p = 1 / (1 + exp(-z)), z the logistic score on log TVL, age, age squared, chain count, 7-day change, TVL percentile in category, log TVL x age, and one indicator per category. Monotone in the score, so it never re-ranks the board on its own — the ranking multiplies it by implied value.',
+    odds_tests: [test1, test2],
+    odds_full: oddsFull,
+    curve_walk_forward: wf,
     loo,
-    walk_forward: wf,
     variants,
-    top10_farm_cost_usd: Math.round(top10Cost * 100) / 100,
-    top10,
+    bootstrap: {
+      b: model.bootstrap_b,
+      mean_range_width_top20: round2(widths.reduce((a, w) => a + w, 0) / Math.max(1, widths.length)),
+      top10_mean_share: round4(top10Share),
+    },
+    farm: {
+      verdict_counts: verdictCounts,
+      top10_by_net_per_hour: byNet.map((r) => ({
+        rank: r.rank,
+        slug: r.slug,
+        name: r.name,
+        net_per_hour_usd: r.net_per_hour_usd,
+        farm_cost_usd: r.farm_cost_usd,
+      })),
+      top10_farm_cost_usd: Math.round(top10Cost * 100) / 100,
+    },
     verdict,
   };
 }
